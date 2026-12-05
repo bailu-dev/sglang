@@ -1,7 +1,7 @@
 """CPU unit tests for NVFP4 fused-MoE backend dispatch in ModelOptNvFp4FusedMoEMethod.apply.
 
-apply() picks the kernel path from the backend the method cached in
-create_moe_runner, not from the process-wide MoE runner backend, which
+apply() picks the kernel path from the backend the method cached before
+weight creation, not from the process-wide MoE runner backend, which
 speculative decoding changes after the weights were prepared. These tests pin
 that for the FlashInfer TRT-LLM path, which serves the regular and the routed
 TRT-LLM backend from one weight prep.

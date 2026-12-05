@@ -125,28 +125,17 @@ def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096):
 
 
 class TestNvfp4MoeScaleLoading(CustomTestCase):
-    def test_auto_runner_backend_avoids_trtllm_on_sm12x(self):
-        """Auto must not pick the TRT-LLM FP4 MoE kernels outside SM10x.
-
-        They only support SM10x; on SM12x (RTX PRO 6000, RTX 5090, GB10)
-        an auto launch failed while loading weights, so SM12x gets Marlin.
-        """
+    def test_auto_backend_selects_weight_layout_before_runner_creation(self):
+        """Thor lacks the TRT-LLM FP4 path, so auto must prepare Marlin weights."""
         expected = {
             (8, 9): MoeRunnerBackend.MARLIN,
             (9, 0): MoeRunnerBackend.MARLIN,
             (10, 0): MoeRunnerBackend.FLASHINFER_TRTLLM,
             (10, 3): MoeRunnerBackend.FLASHINFER_TRTLLM,
+            (11, 0): MoeRunnerBackend.MARLIN,
             (12, 0): MoeRunnerBackend.MARLIN,
             (12, 1): MoeRunnerBackend.MARLIN,
         }
-        with mock.patch.object(
-            modelopt_quant,
-            "get_platform",
-            return_value=SimpleNamespace(is_blackwell=True),
-        ):
-            method = ModelOptNvFp4FusedMoEMethod(
-                SimpleNamespace(use_per_token_activation=False)
-            )
         for capability, backend in expected.items():
             with (
                 self.subTest(capability=capability),
@@ -157,8 +146,20 @@ class TestNvfp4MoeScaleLoading(CustomTestCase):
                 mock.patch.object(
                     modelopt_quant, "get_device_capability", return_value=capability
                 ),
-                mock.patch.object(modelopt_quant, "MoeRunner") as runner,
+                mock.patch.object(
+                    modelopt_quant,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_blackwell=capability[0] >= 10),
+                ),
             ):
+                method = ModelOptNvFp4FusedMoEMethod(
+                    SimpleNamespace(use_per_token_activation=False)
+                )
+                self.assertEqual(
+                    method.use_flashinfer_trtllm_weight_layout,
+                    backend.is_flashinfer_trtllm(),
+                )
+            with mock.patch.object(modelopt_quant, "MoeRunner") as runner:
                 method.create_moe_runner(SimpleNamespace(), MoeRunnerConfig())
                 self.assertEqual(method.get_moe_runner_backend(None), backend)
                 runner.assert_called_once_with(backend, method.moe_runner_config)

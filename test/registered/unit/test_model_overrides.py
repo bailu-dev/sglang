@@ -1078,7 +1078,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
 
     def test_qwen4_fp8_indexer_dtype_platform_gate(self):
-        """fp8_e4m3 needs CUDA SM90/SM100/SM120 and a compressed QSA indexer.
+        """fp8_e4m3 needs CUDA SM90/SM100/SM110/SM120 and a compressed QSA indexer.
         The bf16 spellings never consult the platform."""
         qwen4 = ("Qwen4ExpForConditionalGeneration", "qwen4_exp")
         compressed = {
@@ -1097,7 +1097,14 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             with self.assertRaisesRegex(ValueError, "compressed QSA indexer"):
                 self._construct(*qwen4, qsa_indexer_dtype="fp8_e4m3")
         with override_platform(
-            is_cuda=True, is_sm90=False, is_sm100=False, is_sm120=True
+            is_cuda=True, is_sm90=False, is_sm100=False, is_sm110=True, is_sm120=False
+        ):
+            sa = self._construct(
+                *qwen4, config_extra=compressed, qsa_indexer_dtype="fp8_e4m3"
+            )
+            self.assertEqual(self._resolved(sa, "qsa_indexer_dtype"), "fp8_e4m3")
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=False, is_sm110=False, is_sm120=True
         ):
             sa = self._construct(
                 *qwen4, config_extra=compressed, qsa_indexer_dtype="fp8_e4m3"
@@ -1106,7 +1113,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with override_platform(
             is_cuda=False, is_hip=True, is_sm90=False, is_sm100=False, is_sm120=False
         ):
-            with self.assertRaisesRegex(ValueError, "SM90/SM100/SM120"):
+            with self.assertRaisesRegex(ValueError, "SM90/SM100/SM110/SM120"):
                 self._construct(
                     *qwen4, config_extra=compressed, qsa_indexer_dtype="fp8_e4m3"
                 )

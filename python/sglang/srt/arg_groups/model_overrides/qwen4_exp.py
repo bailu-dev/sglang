@@ -94,10 +94,15 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         platform = get_platform()
         if not (
             platform.is_cuda
-            and (platform.is_sm90 or platform.is_sm100 or platform.is_sm120)
+            and (
+                platform.is_sm90
+                or platform.is_sm100
+                or platform.is_sm110
+                or platform.is_sm120
+            )
         ):
             raise ValueError(
-                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM120 GPU"
+                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM110/SM120 GPU"
             )
         if profile is None:
             raise ValueError(
