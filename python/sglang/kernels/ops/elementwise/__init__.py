@@ -29,6 +29,15 @@ for _fn in ("hc_combine_gate", "hc_combine_apply", "hc_combine_apply_norm"):
     )
 del _fn
 
+register_kernel(
+    KernelSpec(
+        op="elementwise.hc_combine_and_normalize",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.elementwise.hc_combine:hc_combine_and_normalize",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(11, 0), max_sm=(11, 0))}),
+    )
+)
+
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_kernel(

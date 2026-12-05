@@ -541,6 +541,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.hc_mix_prefill_up",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.hc_mix:hc_mix_prefill_up",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(11, 0), max_sm=(11, 0))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.w8a8_block_fp8_matmul_triton",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.gemm.fp8_kernel:w8a8_block_fp8_matmul_triton",

@@ -1,10 +1,10 @@
-"""Fused HC low-rank mix for decode-size batches.
+"""Fused HC low-rank mix for decode and Thor prefill.
 
-One persistent kernel replaces the five-kernel `GatedResidual._mix_compute` chain.
+For decode, one persistent kernel replaces the `GatedResidual._mix_compute` chain.
 One CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock;
 the last CTA to finish resets the barrier counters,
 so a captured CUDA graph replays with them in their initial state.
-Row counts beyond ``_FUSED_MIX_MAX_ROWS`` stay on the torch.compile path.
+Thor prefill fuses the up projection with the mix epilogue.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from sglang.srt.utils import is_npu
 _is_npu = is_npu()
 
 _FUSED_MIX_MAX_ROWS = 16
+HC_PREFILL_FUSED_ROWS = (4096, 8192)
 
 
 @triton.jit
@@ -221,5 +222,89 @@ def fused_hc_mix(
         BLOCK_J=32,
         BLOCK_R=64,
         num_warps=8,
+    )
+    return out
+
+
+@triton.jit
+def _hc_mix_prefill_up_kernel(
+    lowrank_ptr,
+    weight_ptr,
+    normed_ptr,
+    out_ptr,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    tile_h = tl.program_id(1) * BLOCK_H
+    branch_col = tl.arange(0, 4 * BLOCK_H)
+    # Tile corresponding columns of the four branches together so the
+    # projection results can be reduced without a global-memory temporary.
+    col = tile_h + branch_col % BLOCK_H + branch_col // BLOCK_H * H
+    k = tl.arange(0, BLOCK_K)
+    a = lowrank_ptr + row[:, None] * K + k[None, :]
+    b = weight_ptr + k[:, None] + col[None, :] * K
+    acc = tl.full((BLOCK_M, 4 * BLOCK_H), 0, tl.float32)
+    for _ in range(K // BLOCK_K):
+        acc = tl.dot(tl.load(a), tl.load(b), acc)
+        a += BLOCK_K
+        b += BLOCK_K
+
+    # Preserve the BF16 up-projection boundary and FP32 epilogue of the
+    # compiled mix, including the left-to-right sum over the branches.
+    gates = tl.sigmoid(acc.to(tl.bfloat16).to(tl.float32))
+    normed = tl.load(normed_ptr + row[:, None] * (4 * H) + col[None, :])
+    weighted = tl.permute(
+        tl.reshape(gates * normed.to(tl.float32), (BLOCK_M, 4, BLOCK_H)),
+        (0, 2, 1),
+    )
+    even, odd = tl.split(tl.reshape(weighted, (BLOCK_M, BLOCK_H, 2, 2)))
+    branch0, branch2 = tl.split(even)
+    branch1, branch3 = tl.split(odd)
+    mixed = (((branch0 + branch1) + branch2) + branch3) * 0.25
+    out_col = tile_h + tl.arange(0, BLOCK_H)
+    tl.store(out_ptr + row[:, None] * H + out_col[None, :], mixed)
+
+
+def hc_mix_prefill_up(
+    lowrank: torch.Tensor, weight: torch.Tensor, normed: torch.Tensor
+) -> torch.Tensor:
+    """BF16 up projection and weighted branch reduction for 4096 or 8192 Thor rows."""
+    if (
+        lowrank.ndim != 2
+        or lowrank.shape[0] not in HC_PREFILL_FUSED_ROWS
+        or lowrank.shape[1] != 256
+        or normed.shape != (lowrank.shape[0], 8192)
+        or weight.shape != (8192, 256)
+        or lowrank.dtype != torch.bfloat16
+        or normed.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not lowrank.is_contiguous()
+        or not normed.is_contiguous()
+        or not weight.is_contiguous()
+        or not lowrank.is_cuda
+        or weight.device != lowrank.device
+        or normed.device != lowrank.device
+        or torch.cuda.get_device_capability(lowrank.device) != (11, 0)
+    ):
+        raise ValueError("Unsupported input for the Thor HC mix up projection.")
+
+    hidden_size = 2048
+    block_m, block_h, block_k = 64, 32, 32
+    out = normed.new_empty((normed.shape[0], hidden_size))
+    _hc_mix_prefill_up_kernel[(normed.shape[0] // block_m, hidden_size // block_h)](
+        lowrank,
+        weight,
+        normed,
+        out,
+        hidden_size,
+        lowrank.shape[1],
+        block_m,
+        block_h,
+        block_k,
+        num_warps=4,
     )
     return out

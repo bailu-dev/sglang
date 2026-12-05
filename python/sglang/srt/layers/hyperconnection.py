@@ -6,7 +6,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix import (
+    HC_PREFILL_FUSED_ROWS,
+    fused_hc_mix,
+    fused_hc_mix_supported,
+    hc_mix_prefill_up,
+)
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_supported,
     flydsl_hc_mix_weights_supported,
@@ -20,6 +25,15 @@ _is_npu = is_npu()
 @lru_cache(None)
 def _hc_gate_stream(device: int) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
+
+
+def _hc_mix_down(
+    hyper_input_normed: torch.Tensor, weight: torch.Tensor, hc: int
+) -> torch.Tensor:
+    return F.silu(F.linear(hyper_input_normed, weight) / hc)
+
+
+_hc_mix_down_compiled = torch.compile(_hc_mix_down, disable=_is_npu)
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -153,6 +167,15 @@ class GatedResidual(nn.Module):
             self._mix_flydsl_weight_key = None
 
         self._gate_stream = None
+        self._fused_prefill_ok = (
+            self.hc_count == 4
+            and self.hidden_size == 2048
+            and config.hc_per_branch_norm
+            and config.params_dtype == torch.bfloat16
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (11, 0)
+        )
         if use_combine:
             self.block_inject_weight = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -189,8 +212,8 @@ class GatedResidual(nn.Module):
             hc: int,
             hs: int,
         ) -> torch.Tensor:
-            input_mix_weight = F.silu(
-                F.linear(hyper_input_normed, input_mix_weight_down) / hc
+            input_mix_weight = _hc_mix_down(
+                hyper_input_normed, input_mix_weight_down, hc
             )
             input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
             input_mix_weight = torch.sigmoid(input_mix_weight)
@@ -301,6 +324,24 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
+        elif (
+            self._fused_prefill_ok
+            and self.config.hc_lowrank == 256
+            and hyper_input_normed.ndim == 2
+            and hyper_input_normed.shape[0] in HC_PREFILL_FUSED_ROWS
+            and hyper_input_normed.is_cuda
+            and hyper_input_normed.dtype == torch.bfloat16
+            and hyper_input_normed.is_contiguous()
+            and self.input_mix_weight_down.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.is_contiguous()
+        ):
+            lowrank = _hc_mix_down_compiled(
+                hyper_input_normed, self.input_mix_weight_down.weight, self.hc_count
+            )
+            mixed_input = hc_mix_prefill_up(
+                lowrank, self.input_mix_weight_up.weight, hyper_input_normed
+            )
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
@@ -350,7 +391,7 @@ class GatedResidual(nn.Module):
         The BF16 combine result is retained before calculating the next norm.
         Callers must only pass the norm when no PLE or other update intervenes.
         """
-        hyper_input, _, partials = residuals
+        hyper_input, hyper_input_normed, partials = residuals
         if (
             partials is not None
             and next_norm is not None
@@ -369,6 +410,30 @@ class GatedResidual(nn.Module):
                 block_output,
                 hyper_input,
                 partials,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+            )
+        if (
+            self._fused_prefill_ok
+            and block_output.is_cuda
+            and block_output.shape[0] in HC_PREFILL_FUSED_ROWS
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.dtype == torch.bfloat16
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input_normed.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.elementwise.hc_combine import (
+                hc_combine_and_normalize,
+            )
+
+            return hc_combine_and_normalize(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
                 next_norm.weight,
                 next_norm.variance_epsilon,
             )

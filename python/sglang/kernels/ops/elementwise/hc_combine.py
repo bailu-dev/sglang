@@ -45,6 +45,39 @@ def _jit_hc_combine_module(
     )
 
 
+@cache_once
+def _jit_hc_combine_and_normalize_module() -> Module:
+    if torch.version.cuda is None or torch.cuda.get_device_capability() != (11, 0):
+        raise RuntimeError("Fused HC combine and normalization requires SM110.")
+    args = make_cpp_args(4, 2048, is_arch_support_pdl(), torch.bfloat16)
+    return load_jit(
+        "hc_combine_and_normalize",
+        *args,
+        cuda_files=["elementwise/hc_combine.cuh"],
+        cuda_wrappers=[("run", f"HcCombineKernel<{args}>::run_norm")],
+    )
+
+
+def hc_combine_and_normalize(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Combine four HC branches and normalize each 2048-wide BF16 branch."""
+    y = block_output.reshape(-1, 2048)
+    r = residual.reshape(-1, 4 * 2048)
+    n = normed_residual.reshape_as(r)
+    out = torch.empty_like(r)
+    normalized = torch.empty_like(r)
+    _jit_hc_combine_and_normalize_module().run(
+        y, r, n, inject_weight, out, norm_weight, normalized, eps
+    )
+    return out.reshape_as(residual), normalized.reshape_as(residual)
+
+
 def hc_combine(
     block_output: torch.Tensor,
     residual: torch.Tensor,
